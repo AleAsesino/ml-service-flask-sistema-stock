@@ -7,30 +7,57 @@ from flask import Flask, request, jsonify
 app = Flask(__name__)
 
 # ---------------------------------------------------------
-# 1. CARGA DE MODELO Y ARTEFACTOS DE ENTRENAMIENTO
+# 1. CARGA DE MODELOS Y ARTEFACTOS DE ENTRENAMIENTO
 # ---------------------------------------------------------
 BASE_DIR = os.path.dirname(__file__)
 
-MODEL_PATH = os.path.join(BASE_DIR, 'model', 'random_forest_regressor_model.joblib')
+# Rutas actualizadas según la estructura de la imagen
+RF_MODEL_PATH = os.path.join(BASE_DIR, 'model', 'randomForest', 'random_forest_regressor_model.joblib')
+# Si el modelo RF dejó de ser un diccionario y ahora las columnas están separadas, 
+# se cargará x_columns.joblib. Si sigue siendo diccionario, usaremos el mismo fallback.
+RF_COLS_PATH = os.path.join(BASE_DIR, 'model', 'randomForest', 'x_columns.joblib')
 
+LR_MODEL_PATH = os.path.join(BASE_DIR, 'model', 'regresion_lineal', 'modelo_regresion_lineal_ventas_bundle.joblib')
+
+# Variables globales para Random Forest
+model_rf = None
+rf_x_columns = []
+
+# Variables globales para Regresión Lineal
+model_lr = None
+lr_x_columns = []
+
+# Cargar Random Forest
 try:
-    # 1. Cargar el diccionario completo exportado
-    artefacto = joblib.load(MODEL_PATH)
+    artefacto_rf = joblib.load(RF_MODEL_PATH)
     
-    # 2. Extraer el regresor y la lista de columnas de entrada
-    model = artefacto['modelo_ventas']
-    original_X_columns = artefacto['columnas_entrada']
-    
-    # Opcional: extraer también columnas categóricas o reglas si las necesitas
-    original_categorical_cols = artefacto.get('columnas_categoricas', [])
-    
-    print("✅ Modelo ('modelo_ventas') y columnas cargados correctamente desde el diccionario.")
+    # Manejar el caso de si es un diccionario (bundle) o solo el modelo
+    if isinstance(artefacto_rf, dict) and 'modelo_ventas' in artefacto_rf:
+        model_rf = artefacto_rf['modelo_ventas']
+        rf_x_columns = artefacto_rf['columnas_entrada']
+    else:
+        # Fallback por si están separados (basado en la imagen)
+        model_rf = artefacto_rf
+        rf_x_columns = joblib.load(RF_COLS_PATH)
+        
+    print("✅ Modelo Random Forest cargado correctamente.")
 except Exception as e:
-    print(f"❌ Error al cargar los componentes: {e}")
-    model = None
-    original_X_columns = []
+    print(f"❌ Error al cargar Random Forest: {e}")
+
+# Cargar Regresión Lineal (Bundle)
+try:
+    artefacto_lr = joblib.load(LR_MODEL_PATH)
+    
+    # Al ser un bundle (según tu instrucción), extraemos del diccionario
+    model_lr = artefacto_lr['modelo_ventas']
+    lr_x_columns = artefacto_lr['columnas_entrada']
+    
+    print("✅ Modelo de Regresión Lineal cargado correctamente.")
+except Exception as e:
+    print(f"❌ Error al cargar Regresión Lineal: {e}")
+
 # ---------------------------------------------------------
-# 2. FUNCIONES AUXILIARES DE LIMPIEZA
+# 2. FUNCIONES AUXILIARES DE LIMPIEZA (Sin Cambios)
 # ---------------------------------------------------------
 def _parsear_fechas_mixtas(serie):
     texto = serie.astype('string').str.strip()
@@ -48,7 +75,6 @@ def _parsear_fechas_mixtas(serie):
     )
     return resultado
 
-
 def _estandarizar_variantes_texto(serie):
     valores = serie.astype('string').str.strip().str.replace(r'\s+', ' ', regex=True)
     claves = valores.str.casefold()
@@ -60,7 +86,6 @@ def _estandarizar_variantes_texto(serie):
     )
     return claves.map(catalogo).astype('string')
 
-
 def _moda_no_nula(serie):
     valores = serie.dropna()
     if valores.empty:
@@ -68,12 +93,7 @@ def _moda_no_nula(serie):
     moda = valores.mode()
     return moda.iloc[0] if not moda.empty else valores.iloc[0]
 
-
 def limpiar_dataset_compras(data, requiere_target=False):
-    """
-    Limpieza y validación adaptada para inferencia en tiempo real.
-    Nota: 'requiere_target' se establece en False para producción.
-    """
     df_limpio = data.copy()
 
     # 1) Encabezados y texto vacío
@@ -245,9 +265,8 @@ def limpiar_dataset_compras(data, requiere_target=False):
 
     return df_limpio.sort_values(['id_producto', 'fecha_inicio_semana']).reset_index(drop=True)
 
-
 # ---------------------------------------------------------
-# 3. INGENIERÍA DE CARACTERÍSTICAS
+# 3. INGENIERÍA DE CARACTERÍSTICAS (Sin Cambios)
 # ---------------------------------------------------------
 def crear_caracteristicas_ventas(data):
     features = data.copy().sort_values(['id_producto', 'fecha_inicio_semana'])
@@ -301,11 +320,10 @@ def crear_caracteristicas_ventas(data):
 
     return features
 
-
 # ---------------------------------------------------------
 # 4. PREPROCESAMIENTO COMPLETO PARA INFERENCIA
 # ---------------------------------------------------------
-def preprocess_for_prediction(raw_df, original_X_columns):
+def preprocess_for_prediction(raw_df, target_x_columns):
     # 1. Limpieza inicial
     df_limpio = limpiar_dataset_compras(raw_df, requiere_target=False)
 
@@ -327,25 +345,25 @@ def preprocess_for_prediction(raw_df, original_X_columns):
     for col in columnas_categoricas:
         X_processed[col] = X_processed[col].astype('object').where(X_processed[col].notna(), np.nan)
 
-    # 5. Si el modelo utiliza One-Hot Encoding (o columnas dummies), se procesa aquí
+    # 5. One-Hot Encoding
     X_processed = pd.get_dummies(X_processed, columns=columnas_categoricas, drop_first=True)
 
     # 6. Alineación de columnas con las esperadas por el modelo en entrenamiento
-    missing_cols = set(original_X_columns) - set(X_processed.columns)
+    missing_cols = set(target_x_columns) - set(X_processed.columns)
     for c in missing_cols:
         X_processed[c] = 0
 
-    # Retornar exactamente con las columnas y orden con el que fue entrenado el modelo
-    return X_processed[original_X_columns].copy()
-
+    # Retornar exactamente con las columnas y orden con el que fue entrenado el modelo respectivo
+    return X_processed[target_x_columns].copy()
 
 # ---------------------------------------------------------
-# 5. ENDPOINT HTTP PARA RECIBIR JSON
+# 5. LÓGICA COMPARTIDA Y ENDPOINTS HTTP
 # ---------------------------------------------------------
-@app.route('/predict', methods=['POST'])
-def predict():
-    if model is None:
-        return jsonify({'error': 'El modelo no está disponible.'}), 500
+
+def _ejecutar_prediccion(modelo, columnas_esperadas):
+    """Función centralizada para procesar la petición y devolver predicciones"""
+    if modelo is None:
+        return jsonify({'error': 'El modelo no está disponible o no se cargó correctamente.'}), 500
 
     json_data = request.get_json()
 
@@ -360,11 +378,11 @@ def predict():
         else:
             return jsonify({'error': 'Estructura JSON no soportada.'}), 400
 
-        # Preprocesar datos
-        X_ready = preprocess_for_prediction(raw_df, original_X_columns)
+        # Preprocesar datos usando las columnas que requiere el modelo específico
+        X_ready = preprocess_for_prediction(raw_df, columnas_esperadas)
 
         # Realizar predicciones
-        predictions = model.predict(X_ready)
+        predictions = modelo.predict(X_ready)
 
         return jsonify({
             'status': 'success',
@@ -376,6 +394,17 @@ def predict():
             'status': 'error',
             'message': f'Error al procesar la predicción: {str(e)}'
         }), 500
+
+
+@app.route('/predict/random_forest', methods=['POST'])
+def predict_rf():
+    """Endpoint exclusivo para el modelo de Random Forest"""
+    return _ejecutar_prediccion(model_rf, rf_x_columns)
+
+@app.route('/predict/regresion_lineal', methods=['POST'])
+def predict_lr():
+    """Endpoint exclusivo para el modelo de Regresión Lineal"""
+    return _ejecutar_prediccion(model_lr, lr_x_columns)
 
 
 if __name__ == '__main__':
